@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>Lily hop</title>
-<meta name="claude:search" content="A one-button arcade game. Hold to charge a frog's jump, let go to leap to the next lily pad, and land on the flower for bonus points. Illustrated pond at sunset, with score, best score and sound. Similar to a timing jumper or endless hopper.">
+<meta name="claude:search" content="A one-button arcade game. Hold to charge a frog's jump, let go to leap to the next lily pad, and land on the flower for bonus points. Illustrated pond at sunset, with a username, score, best score, sound and a shared top 10 leaderboard. Similar to a timing jumper or endless hopper.">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@600;800&display=swap">
 <style>
@@ -21,13 +21,30 @@ button:focus-visible{outline:3px solid #fff;outline-offset:3px}
 #panel[hidden]{display:none}
 h1{margin:0;font-size:clamp(42px,11vw,52px);line-height:1.05;font-weight:800}
 #panel p{margin:8px 0 14px}
-#go{background:#4a1638;color:#fff6e6;font-size:20px;padding:8px 30px}
+#play{display:flex;gap:8px;pointer-events:auto}
+#who{flex:1;min-height:48px;font:inherit;font-size:18px;color:#4a1638;background:#fff6e6;border:2px solid #4a1638;border-radius:24px;padding:4px 18px;user-select:text;-webkit-user-select:text}
+#who::placeholder{color:#8a5f78}
+#who:focus-visible{outline:3px solid #fff;outline-offset:2px}
+#go{background:#4a1638;color:#fff6e6;font-size:20px;padding:6px 22px;white-space:nowrap}
+#err{min-height:24px;margin:4px 0!important}
+#lb,#shut{background:#fff6e6;color:#4a1638}
+[hidden]{display:none!important}
+dialog{width:min(92vw,400px);max-height:88vh;overflow:auto;border:0;border-radius:24px;padding:20px;background:#4a1638;color:#fff6e6;text-align:center}
+dialog::backdrop{background:#0d3a4499}
+h2{margin:0 0 8px;font-size:30px;line-height:1.1}
+ol{list-style:none;margin:0 0 16px;padding:0;text-align:left}
+li{display:grid;grid-template-columns:28px minmax(0,1fr) auto;gap:8px;padding:5px 12px;border-radius:12px}
+li span:nth-child(2){overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+li.me{background:#ff8fbd;color:#4a1638}
+@media(max-height:600px){#panel{top:8%}}
 </style>
 </head>
 <body>
 <canvas id="c" aria-label="Frog jumping between lily pads. Hold Space to charge, release to jump."></canvas>
 <header><div id="score" aria-live="polite">0</div><div id="side"><span>Best <b id="best">0</b></span><button id="snd" aria-pressed="true">Sound on</button></div></header>
-<div id="panel"><h1 id="ttl">Lily hop</h1><p id="msg">Hold to charge, let go to jump. Land on the flower for bonus points.</p><button id="go">Play</button></div>
+<div id="panel"><h1 id="ttl">Lily hop</h1><p id="msg">Hold to charge, let go to jump. Land on the flower for bonus points.</p><form id="play"><input id="who" aria-label="Username" aria-describedby="err" placeholder="Username" maxlength="14" autocomplete="nickname" autocapitalize="off" spellcheck="false"><button id="go">Play</button></form><p id="err" role="status"></p><button id="lb" hidden>Leaderboard</button></div>
+<dialog id="board" aria-labelledby="bt"><h2 id="bt">Top 10</h2><p id="bs" role="status"></p><ol id="list"></ol><button id="shut">Close</button></dialog>
+<script src="config.js"></script>
 <script>
 {
 const $=i=>document.getElementById(i),c=$('c'),g=c.getContext('2d'),TAU=Math.PI*2;
@@ -49,12 +66,57 @@ function reset(){
   frog={x:0,y:0,pad:0};cam=-100;score=streak=hops=power=0;fx=[];hud();
 }
 function hud(){$('score').textContent=score;$('best').textContent=best;$('snd').textContent=sound?'Sound on':'Sound off';$('snd').setAttribute('aria-pressed',sound)}
-function start(){reset();mode='idle';$('panel').hidden=true;$('go').blur()}
+// Leaderboard. Scores live in Supabase; see leaderboard.sql and config.js.
+const cfg=window.LILY_BOARD||{},online=!!(cfg.url&&cfg.key)&&!cfg.key.startsWith('sb_secret_');
+let me='',mine={},run=0;
+try{me=localStorage.getItem('lilyhop.name')||'';mine=JSON.parse(localStorage.getItem('lilyhop.mine'))||{}}catch{}
+$('who').value=me;$('lb').hidden=!online;
+if(online)$('err').textContent='Your username shows on the public leaderboard.';
+async function api(path,body){
+  const h={apikey:cfg.key,'Content-Type':'application/json'};
+  if(cfg.key.startsWith('eyJ'))h.Authorization='Bearer '+cfg.key; // older anon keys
+  if(body)h.Prefer='return=minimal';
+  const r=await fetch(cfg.url.trim().replace(/\/+$/,'')+'/rest/v1/'+path,{method:body?'POST':'GET',headers:h,body:body&&JSON.stringify(body),signal:AbortSignal.timeout(10000)});
+  if(!r.ok)throw Error(r.status);
+  return body?null:r.json();
+}
+const top10=()=>api('leaderboard?select=name,score&order=score.desc,created_at.asc&limit=10');
+const same=n=>n.toLowerCase()===me.toLowerCase();
+function readName(){
+  const n=$('who').value.replace(/\s+/g,' ').trim();
+  if([...n].length<2){$('err').textContent='Enter a username of at least 2 characters to play.';$('who').focus();return false}
+  me=n;$('who').value=n;save('name',n);return true;
+}
+async function submit(){
+  // Keep each username's best until it has been saved, so a lost connection is retried next game.
+  const k='u:'+me.toLowerCase(),b=mine[k]||{score:0};
+  if(score>b.score)mine[k]={name:me,score,hops,sent:false};
+  save('mine',JSON.stringify(mine));
+  if(!online||!mine[k])return;
+  const id=run,say=m=>{if(id===run&&mode==='over')$('err').textContent=m},d=mine[k];
+  try{
+    if(!d.sent){say('Saving your score...');await api('scores',{name:d.name,score:d.score,hops:d.hops});d.sent=true;save('mine',JSON.stringify(mine))}
+    const i=(await top10()).findIndex(x=>x.name.toLowerCase()===d.name.toLowerCase());
+    say(i<0?`Your best is ${d.score}. Keep going to reach the top 10.`:`You are number ${i+1} on the leaderboard.`);
+  }catch{say(d.sent?'Score saved, but the leaderboard did not load.':'Could not save your score. It will try again after your next game.')}
+}
+async function showBoard(){
+  $('board').showModal();$('list').replaceChildren();$('bs').textContent='Loading...';
+  try{
+    const rows=await top10();$('bs').textContent=rows.length?'':'No scores yet. Be the first!';
+    $('list').replaceChildren(...rows.map((x,i)=>{
+      const li=document.createElement('li');if(same(x.name))li.className='me';
+      for(const v of [i+1,x.name,x.score]){const e=document.createElement('span');e.textContent=v;li.append(e)}
+      return li;
+    }));
+  }catch{$('bs').textContent='The leaderboard did not load. Please try again in a moment.'}
+}
+function start(){if(!readName())return;run++;$('err').textContent='';$('who').blur();reset();mode='idle';$('panel').hidden=true;$('go').blur()}
 function over(){
   mode='over';overAt=t;const nb=score>best;if(nb){best=score;save('best',best)}
   $('ttl').textContent=nb?'New best!':'Splash!';
   $('msg').textContent=`You scored ${score} in ${hops} ${hops===1?'hop':'hops'}.`;
-  $('go').textContent='Play again';$('panel').hidden=false;hud();
+  $('go').textContent='Play again';$('panel').hidden=false;hud();submit();
 }
 function beep(a,b,d,type='sine',v=.12){
   if(!sound)return;
@@ -213,10 +275,11 @@ addEventListener('pointerup',release);
 const cancel=()=>{if(mode==='charge'){mode='idle';power=0}};
 addEventListener('pointercancel',cancel);addEventListener('blur',cancel);
 c.addEventListener('contextmenu',e=>e.preventDefault());
-const key=e=>(e.code==='Space'||e.code==='ArrowUp')&&e.target!==$('snd');
+const key=e=>(e.code==='Space'||e.code==='ArrowUp')&&!$('board').open&&!e.target.closest?.('input,#snd,#lb');
 addEventListener('keydown',e=>{if(key(e)){e.preventDefault();if(!e.repeat)press()}});
 addEventListener('keyup',e=>{if(key(e)){e.preventDefault();release()}});
-$('go').addEventListener('click',()=>{if(mode==='menu'||mode==='over')start()});
+$('play').addEventListener('submit',e=>{e.preventDefault();if(mode==='menu'||mode==='over')start()});
+$('lb').addEventListener('click',showBoard);$('shut').addEventListener('click',()=>$('board').close());
 $('snd').addEventListener('click',()=>{sound=!sound;save('sound',sound?1:0);hud();beep(440,660,.1)});
 addEventListener('resize',size);
 reset();size();
